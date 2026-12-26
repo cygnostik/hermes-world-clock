@@ -113,9 +113,10 @@ export function localZone() {
 	}
 }
 
-/** The menu list: curated zones plus the user's local zone if it is missing. */
-export function zoneList(local = localZone()) {
-	return ZONES.includes(local) ? ZONES : [local, ...ZONES];
+/** Keep former local zones editable after travel or a system zone change. */
+export function zoneList(local = localZone(), enabled = []) {
+	const extra = [...new Set([local, ...enabled])].filter((tz) => !ZONES.includes(tz));
+	return extra.length ? [...extra, ...ZONES] : ZONES;
 }
 
 /** "America/Argentina/Buenos_Aires" -> "Buenos Aires". */
@@ -124,12 +125,17 @@ export function cityOf(tz) {
 	return tz.split("/").pop().replace(/_/g, " ");
 }
 
+function storedZone(raw) {
+	if (typeof raw !== "string") return null;
+	return Object.hasOwn(LEGACY_IDS, raw) ? LEGACY_IDS[raw] : raw;
+}
+
 /** Normalize stored ids (IANA or legacy) to valid, de-duplicated IANA ids. */
 export function normalizeIds(ids) {
 	if (!Array.isArray(ids)) return [];
 	const out = [];
 	for (const raw of ids) {
-		const tz = LEGACY_IDS[raw] ?? raw;
+		const tz = storedZone(raw);
 		if (isValidZone(tz) && !out.includes(tz)) out.push(tz);
 	}
 	return out;
@@ -166,22 +172,51 @@ export function offsetOf(tz, d) {
 // State
 // ---------------------------------------------------------------------------
 
-const $enabled = atom([]);
-const $selected = atom("");
-let storage = null;
+function createClock(ctx) {
+	const $enabled = atom([]);
+	const $selected = atom("");
+	const $unsaved = atom(false);
+	let storage = null;
 
-function setEnabled(ids) {
-	const order = zoneList();
-	const clean = order.filter((tz) => ids.includes(tz));
-	if (!clean.length) return;
-	$enabled.set(clean);
-	storage?.set("enabled", clean);
-	if (!clean.includes($selected.get())) setSelected(clean[0]);
-}
+	function saveState(enabled, selected) {
+		// Older hosts return void. Current hosts can also signal failure with false.
+		// Retry both values on the next edit so a partially written pair can recover.
+		try {
+			const saved = storage && storage.set("enabled", enabled) !== false
+				&& storage.set("selected", selected) !== false;
+			$unsaved.set(!saved);
+		} catch {
+			$unsaved.set(true);
+		}
+		$enabled.set(enabled);
+		$selected.set(selected);
+	}
 
-function setSelected(tz) {
-	$selected.set(tz);
-	storage?.set("selected", tz);
+	function setEnabled(ids) {
+		const order = zoneList(localZone(), $enabled.get());
+		const clean = order.filter((tz) => ids.includes(tz));
+		if (!clean.length) return;
+		saveState(clean, clean.includes($selected.get()) ? $selected.get() : clean[0]);
+	}
+
+	function setSelected(tz) {
+		if ($enabled.get().includes(tz)) saveState($enabled.get(), tz);
+	}
+
+	try {
+		storage = ctx.storage;
+		const { enabled, selected } = loadState(storage);
+		saveState(enabled, selected);
+	} catch {
+		// A failed read must never replace existing preferences with defaults.
+		storage = null;
+		const fallback = defaultEnabled();
+		$enabled.set(fallback);
+		$selected.set(fallback[0]);
+		$unsaved.set(true);
+	}
+
+	return { $enabled, $selected, $unsaved, setEnabled, setSelected };
 }
 
 /** Re-render on each minute boundary; one timer per mounted chip. */
@@ -231,10 +266,13 @@ function ZoneRow({ tz, now, checked, onSelect, trailing }) {
 	});
 }
 
-function WorldClock() {
+function WorldClock({ clock }) {
+	const { $enabled, $selected, $unsaved, setEnabled, setSelected } = clock;
 	const now = useMinute();
 	const enabled = useValue($enabled);
 	const selected = useValue($selected);
+	const unsaved = useValue($unsaved);
+	const notice = unsaved ? " · Zone settings could not be saved" : "";
 	const [open, setOpen] = useState(false);
 	const [editing, setEditing] = useState(false);
 
@@ -258,7 +296,7 @@ function WorldClock() {
 		),
 	);
 
-	const editRows = zoneList().map((tz) => {
+	const editRows = editing ? zoneList(localZone(), enabled).map((tz) => {
 		const on = enabled.includes(tz);
 		return jsx(
 			ZoneRow,
@@ -275,7 +313,7 @@ function WorldClock() {
 			},
 			tz,
 		);
-	});
+	}) : [];
 
 	const footer = (label, next) =>
 		jsx(
@@ -303,12 +341,12 @@ function WorldClock() {
 				children: jsx("button", {
 					type: "button",
 					className: CHIP_CLASS,
-					"aria-label": `World clock: ${tz2label(shown, now)}`,
-					title: `${shown} \u00b7 ${dayOf(shown, now)} \u00b7 ${offsetOf(shown, now)}`,
+					"aria-label": `World clock: ${tz2label(shown, now)}${notice}`,
+					title: `${shown} \u00b7 ${dayOf(shown, now)} \u00b7 ${offsetOf(shown, now)}${notice}`,
 					children: jsx("span", {
 						className: "truncate",
 						style: NUM,
-						children: `${cityOf(shown)} ${timeOf(shown, now)}`,
+						children: `${cityOf(shown)} ${timeOf(shown, now)}${unsaved ? " ⚠" : ""}`,
 					}),
 				}),
 			}),
@@ -319,6 +357,11 @@ function WorldClock() {
 				className: "w-72",
 				style: editing ? { maxHeight: 380, overflowY: "auto" } : undefined,
 				children: [
+					unsaved && jsx("div", {
+						role: "status",
+						className: "px-2 py-1 text-xs",
+						children: "Zone settings could not be saved.",
+					}, "warning"),
 					...(editing ? editRows : pickRows),
 					jsx(DropdownMenuSeparator, {}, "sep"),
 					editing ? footer("Done", false) : footer("Edit zones\u2026", true),
@@ -337,7 +380,7 @@ export function loadState(store, local = localZone()) {
 	let enabled = normalizeIds(store?.get("enabled", null));
 	if (!enabled.length) enabled = defaultEnabled(local);
 	const rawSel = store?.get("selected", null);
-	const sel = LEGACY_IDS[rawSel] ?? rawSel;
+	const sel = storedZone(rawSel);
 	const selected = enabled.includes(sel) ? sel : enabled[0];
 	return { enabled, selected };
 }
@@ -346,13 +389,7 @@ export default {
 	id: "world-clock",
 	name: "World Clock",
 	register(ctx) {
-		storage = ctx.storage;
-		const { enabled, selected } = loadState(storage);
-		$enabled.set(enabled);
-		$selected.set(selected);
-		storage.set("enabled", enabled);
-		storage.set("selected", selected);
-
+		const clock = createClock(ctx);
 		ctx.register({
 			id: "clock",
 			area: STATUSBAR_AREAS.right,
@@ -362,7 +399,7 @@ export default {
 			data: {
 				id: "world-clock",
 				toggleLabel: "World clock",
-				render: () => jsx(WorldClock, {}),
+				render: () => jsx(WorldClock, { clock }),
 			},
 		});
 	},
